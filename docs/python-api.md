@@ -715,6 +715,12 @@ Event types are `"text"`, `"reasoning"`, `"tool_call_name"`, `"tool_call_args"`,
 
 Iterating against the response object itself (`for chunk in response`) yields only text strings — reasoning and tool-call events are filtered out.
 
+#### Knowing why a response ended
+
+The provider's termination reason is available as `Message.stop_reason` on each assembled assistant message (for OpenAI-compatible models this is the streamed `finish_reason`: `"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, ...). `response.stop_reason` is a convenience for the final assistant message in the common single-message case. A value of `"length"` means the generation hit the max-token limit and may be truncated — including a half-streamed tool call — so callers can decide whether to retry or continue instead of treating the turn as complete.
+
+The fact travels as a `type="stop_reason"` control `StreamEvent` (with `event.stop_reason` set and `event.message_index` routing it to the right message); it is not assembled into a Part and plain text iteration skips it. In responses containing several assistant messages, each message carries its own reason. The value is preserved by `response.to_dict()` / `Response.from_dict()`, `AsyncResponse.to_sync_response()`, and the SQLite log store.
+
 (python-api-messages-reasoning)=
 
 #### Hiding reasoning output

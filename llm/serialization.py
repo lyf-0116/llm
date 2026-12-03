@@ -142,6 +142,13 @@ class MessageDict(TypedDict):
     role: str
     parts: list[PartDict]
     provider_metadata: NotRequired[dict[str, Any]]
+    # Why this assistant message ended: the provider's termination reason
+    # ("stop", "length", "tool_calls", "content_filter", ...). Attached
+    # per message because one Response can assemble several assistant
+    # messages (e.g. OpenAI Responses server-side tool execution) and
+    # each may end for a different reason. Absent on user/system/tool
+    # messages and on payloads written before this field existed.
+    stop_reason: NotRequired[str]
 
 
 # ---- Response + nested shapes -----------------------------------------------
@@ -180,3 +187,9 @@ class ResponseDict(TypedDict):
     id: NotRequired[str]
     usage: NotRequired[UsageDict]
     datetime_utc: NotRequired[str]
+    # Overall termination reason of the response, mirroring the last
+    # assistant message's ``stop_reason``. The per-message values in
+    # ``messages[*].stop_reason`` are authoritative for multi-message
+    # responses; this top-level key is a convenience for the common
+    # single-message case (e.g. detecting a max_tokens truncation).
+    stop_reason: NotRequired[str]

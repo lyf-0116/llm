@@ -226,11 +226,22 @@ class Message:
     carries opaque provider-specific data attached to the message as a
     whole; part-level data lives on the individual Part's
     `provider_metadata`.
+
+    `stop_reason` is the provider's termination reason for an assistant
+    message (OpenAI `finish_reason`: `"stop"`, `"length"`,
+    `"tool_calls"`, `"content_filter"`, ...). It is message-level
+    metadata rather than a Part because it describes how the whole
+    message ended — in particular `"length"` marks a max_tokens
+    truncation whose trailing tool-call arguments may be incomplete.
+    Multi-message responses carry one value per Message, since each
+    assistant message can end differently. `None` means the reason was
+    not reported / not applicable.
     """
 
     role: str
     parts: list[Part] = field(default_factory=list)
     provider_metadata: dict[str, Any] | None = None
+    stop_reason: str | None = None
 
     def to_dict(self) -> MessageDict:
         d: dict[str, Any] = {
@@ -239,6 +250,8 @@ class Message:
         }
         if self.provider_metadata:
             d["provider_metadata"] = self.provider_metadata
+        if self.stop_reason is not None:
+            d["stop_reason"] = self.stop_reason
         return d  # type: ignore[return-value]
 
     @staticmethod
@@ -247,6 +260,7 @@ class Message:
             role=d["role"],
             parts=[Part.from_dict(p) for p in d.get("parts", [])],
             provider_metadata=d.get("provider_metadata"),
+            stop_reason=d.get("stop_reason"),
         )
 
 
@@ -346,6 +360,15 @@ class StreamEvent:
     calls); most plugins leave it at 0 and get a single assistant
     Message. Events with distinct indexes assemble into distinct
     Messages, in first-seen order.
+
+    Control events carry no content and never assemble into a Part.
+    The recognized control type is `type="stop_reason"` (with
+    `"stop"` accepted as an alias): its `stop_reason` field holds the
+    provider's termination reason (`"stop"`, `"length"`,
+    `"tool_calls"`, ...; a reason carried in `chunk` is accepted too)
+    and its `message_index` says which assistant message it terminates.
+    The assembler routes it onto that Message's `stop_reason` instead
+    of allocating a part index or merging it into the text family.
     """
 
     type: str  # "text" / "reasoning" / "tool_call_name" /
@@ -358,3 +381,6 @@ class StreamEvent:
     redacted: bool = False
     provider_metadata: dict[str, Any] | None = None
     message_index: int = 0
+    # Control-event payload for type="stop_reason": the provider's
+    # finish/stop reason for the message at `message_index`.
+    stop_reason: str | None = None

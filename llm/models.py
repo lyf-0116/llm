@@ -1163,6 +1163,13 @@ class _BaseResponse:
     conversation: Optional["_BaseConversation"] = None
     _key: str | None = None
 
+    # StreamEvent types that carry message-level control facts rather
+    # than content. They must not be allocated a part_index, merged
+    # into a content family, or assembled into a Part; the
+    # ``stop_reason`` control event (``"stop"`` is accepted as an
+    # alias) is routed onto its assistant Message by message_index.
+    _CONTROL_EVENT_TYPES = frozenset({"stop_reason", "stop"})
+
     def __init__(
         self,
         prompt: Prompt,
@@ -1243,8 +1250,12 @@ class _BaseResponse:
         if loaded is not None:
             return list(loaded)
         return [
-            Message(role="assistant", parts=parts)
-            for parts in self._build_message_parts()
+            Message(
+                role="assistant",
+                parts=parts,
+                stop_reason=stop_reason,
+            )
+            for _message_index, parts, stop_reason in self._build_message_records()
         ]
 
     @staticmethod
@@ -1270,6 +1281,14 @@ class _BaseResponse:
             self._auto_last_family = None
             self._auto_last_index = None
         self._auto_last_message_index = event.message_index
+
+        # Control events describe how a message ended, not what it
+        # contains. Return before the part-index allocation below so a
+        # stop_reason event cannot fall into the text/reasoning family
+        # fallback at the end of this method and get merged into a
+        # content part.
+        if event.type in self._CONTROL_EVENT_TYPES:
+            return
 
         if event.part_index is not None:
             self._auto_index_max = max(self._auto_index_max, event.part_index)
@@ -1363,16 +1382,21 @@ class _BaseResponse:
         across message boundaries. See ``_build_message_parts``."""
         return [part for parts in self._build_message_parts() for part in parts]
 
-    def _build_message_parts(self) -> list[list[Any]]:
-        """Assemble Part objects from the accumulated stream events,
-        grouped into one parts-list per assistant message.
+    def _build_message_records(
+        self,
+    ) -> list[tuple[int, list[Any], str | None]]:
+        """Assemble ``(message_index, parts, stop_reason)`` records
+        from the accumulated stream events, one record per assistant
+        message in first-seen order.
 
         Most providers emit a single assistant message, so the result
         is usually a one-element list. Events carrying an explicit
         ``message_index`` (OpenAI Responses server-side tool execution
         interleaves multiple ``message`` output items in one response)
-        split into one parts-list per distinct index, in first-seen
-        order.
+        split into one record per distinct index, in first-seen order.
+        The third element is the message's termination reason gathered
+        from ``stop_reason`` control events (one per message index;
+        ``None`` when the provider did not report one).
 
         Events sharing a part_index group into one Part. Mixing
         families (text vs tool_call vs reasoning vs tool_result) at the
@@ -1380,9 +1404,10 @@ class _BaseResponse:
         silently dropping content.
 
         Fallback: when no stream events were recorded (response was
-        rehydrated from SQLite via ``from_row``), synthesize a
-        TextPart from ``self._chunks`` plus any ``self._tool_calls``
-        restored by the row loader. Reasoning signatures are not
+        rehydrated from the legacy SQLite ``from_row`` path), synthesize
+        a TextPart from ``self._chunks`` plus any ``self._tool_calls``
+        restored by the row loader and recover the stop reason from the
+        raw ``response_json`` envelope. Reasoning signatures are not
         recoverable from SQLite in this fallback — use
         ``response.to_dict()`` / ``Response.from_dict()`` for
         structure-preserving persistence.
@@ -1411,18 +1436,40 @@ class _BaseResponse:
                         tool_call_id=tc.tool_call_id,
                     )
                 )
-            return [fallback_parts] if fallback_parts else []
+            if fallback_parts:
+                return [(0, fallback_parts, self._stop_reason_from_response_json())]
+            return []
 
-        # Group events by their (resolved) part_index, preserving the
-        # order in which each index was first seen. Then build one Part
-        # per group. This handles non-adjacent same-index events (e.g.
-        # text → tool_call → text where the plugin pinned both text
-        # bursts to part_index=0) by merging them into one Part. Each
-        # group belongs to the message of its first event.
+        # Message-level stop reasons ride on control events, not Parts.
+        # Collect them per message_index first so the final records can
+        # attach the right reason to each assistant Message (a single
+        # global field could not represent a multi-message response
+        # whose messages ended differently).
+        stop_reasons: dict[int, str] = {}
+        for event in self._stream_events:
+            if event.type in self._CONTROL_EVENT_TYPES:
+                # The reason normally rides the dedicated stop_reason
+                # field; accept a chunk payload too for plugins that
+                # populate the required chunk field with the reason.
+                reason = event.stop_reason or (event.chunk or None)
+                if reason:
+                    # Providers emit one terminal finish event per
+                    # choice; last-wins keeps duplicates harmless.
+                    stop_reasons[event.message_index] = reason
+
+        # Group content events by their (resolved) part_index, preserving
+        # the order in which each index was first seen. Then build one
+        # Part per group. This handles non-adjacent same-index events
+        # (e.g. text → tool_call → text where the plugin pinned both
+        # text bursts to part_index=0) by merging them into one Part.
+        # Each group belongs to the message of its first event. Control
+        # events have no part_index and never join a group.
         groups: dict[int, list[Any]] = {}
         order: list[int] = []
         group_message: dict[int, int] = {}
         for event in self._stream_events:
+            if event.type in self._CONTROL_EVENT_TYPES:
+                continue
             pi = event.part_index
             if pi not in groups:
                 groups[pi] = []
@@ -1523,6 +1570,11 @@ class _BaseResponse:
         messages_parts = [by_message[mi] for mi in message_order]
         if not messages_parts:
             messages_parts = [[]]
+            # The synthetic slot below absorbs add_tool_call() calls
+            # when the stream carried no content parts (e.g. only a
+            # stop control event). Align it with the message index the
+            # control events named, defaulting to the sole message.
+            message_order = [next(iter(stop_reasons), 0)]
 
         # Merge in any tool calls registered via add_tool_call() that the
         # plugin didn't also emit as StreamEvents. Dedup by tool_call_id so
@@ -1562,7 +1614,40 @@ class _BaseResponse:
                 ]
                 messages_parts[i] = redacted_parts + other_parts
 
-        return [parts for parts in messages_parts if parts]
+        return [
+            (message_index, parts, stop_reasons.get(message_index))
+            for message_index, parts in zip(message_order, messages_parts)
+            if parts
+        ]
+
+    def _build_message_parts(self) -> list[list[Any]]:
+        """Part lists per assistant message, dropping empty messages.
+
+        Message-level metadata (``stop_reason``) travels with the
+        records returned by :meth:`_build_message_records`.
+        """
+        return [parts for _mi, parts, _sr in self._build_message_records()]
+
+    def _stop_reason_from_response_json(self) -> str | None:
+        """Best-effort stop/finish reason from the raw provider JSON.
+
+        Covers the shapes left by the legacy ``from_row`` rehydration
+        path: ``combine_chunks()`` stores a top-level
+        ``finish_reason`` and non-streaming chat completions keep
+        ``choices[0].finish_reason``.
+        """
+        raw = self.response_json
+        if not isinstance(raw, dict):
+            return None
+        top_level = raw.get("finish_reason")
+        if isinstance(top_level, str) and top_level:
+            return top_level
+        choices = raw.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            finish_reason = choices[0].get("finish_reason")
+            if isinstance(finish_reason, str) and finish_reason:
+                return finish_reason
+        return None
 
     def add_tool_call(self, tool_call: ToolCall):
         self._tool_calls.append(_ensure_tool_call_id(tool_call))
@@ -1696,6 +1781,25 @@ class _BaseResponse:
             self.input_tokens, self.output_tokens, self.token_details
         )
 
+    @property
+    def stop_reason(self) -> str | None:
+        """Termination reason of the response's final assistant message.
+
+        Convenience for the common single-assistant-message case:
+        ``"length"`` means the model stopped at max_tokens and the
+        output (potentially a half-streamed tool call) is truncated,
+        while ``"stop"`` / ``"tool_calls"`` are normal completions.
+        For a response that assembled several assistant messages with
+        different reasons, read ``response.messages()[i].stop_reason``
+        per message instead — this property returns the last message's
+        reason.
+        """
+        for message in reversed(self._messages_now()):
+            reason = getattr(message, "stop_reason", None)
+            if reason:
+                return reason
+        return None
+
     def log_to_db(self, db):
         # Everything - thread, turn, messages, parts, fragments,
         # attachments, tools - is recorded in the content-addressed
@@ -1720,13 +1824,27 @@ def _response_to_dict(response: "_BaseResponse") -> ResponseDict:
         for key, value in dict(response.prompt.options).items()
         if value is not None
     }
+    output_messages = response._messages_now()
     payload: dict[str, Any] = {
         "model": response.model.model_id,
         "prompt": {
             "messages": [m.to_dict() for m in response.prompt.messages],
         },
-        "messages": [m.to_dict() for m in response._messages_now()],
+        "messages": [m.to_dict() for m in output_messages],
     }
+    # Top-level convenience mirror of the final assistant message's
+    # stop reason; the per-message values are the canonical record for
+    # multi-message responses.
+    final_stop_reason = next(
+        (
+            message.stop_reason
+            for message in reversed(output_messages)
+            if getattr(message, "stop_reason", None)
+        ),
+        None,
+    )
+    if final_stop_reason is not None:
+        payload["stop_reason"] = final_stop_reason
     if options:
         payload["prompt"]["options"] = options
     if response.prompt._system:
@@ -1768,6 +1886,17 @@ def _response_from_dict(
     prompt_data = data.get("prompt", {})
     input_messages = [Message.from_dict(m) for m in prompt_data.get("messages", [])]
     output_messages = [Message.from_dict(m) for m in data.get("messages", [])]
+    # Payloads written by older/newer tooling may carry only the
+    # top-level stop_reason. Attach it to the final assistant message
+    # when the per-message field is absent so the fact survives reload.
+    top_level_stop_reason = data.get("stop_reason")
+    if (
+        isinstance(top_level_stop_reason, str)
+        and top_level_stop_reason
+        and output_messages
+        and output_messages[-1].stop_reason is None
+    ):
+        output_messages[-1].stop_reason = top_level_stop_reason
 
     options_kwargs = prompt_data.get("options") or {}
     system = prompt_data.get("system")

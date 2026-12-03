@@ -732,3 +732,16 @@ def m027_turns_response_json(db):
     # response. NULL for turns logged before this column existed and
     # for models that expose no raw payload.
     db["turns"].add_column("response_json", str)
+
+
+@migration
+def m028_message_stop_reason(db):
+    # Message-level termination reason (provider finish_reason:
+    # "stop", "length", "tool_calls", ...). The content-addressed
+    # messages table previously stored only role + provider_metadata;
+    # the reason travelled only inside the raw turn response_json, so
+    # loading a thread back through LogStore lost the truncation fact.
+    # NULL for messages written before this migration (those payloads
+    # never carried a stop_reason in the hashed Message dict either).
+    if "stop_reason" not in db["messages"].columns_dict:
+        db["messages"].add_column("stop_reason", str)

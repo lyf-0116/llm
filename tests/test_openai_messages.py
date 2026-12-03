@@ -397,10 +397,17 @@ class TestStreamingExecuteYieldsStreamEvents:
         # At least one StreamEvent, all text, all at part_index=0.
         assert events, "expected stream events"
         assert all(isinstance(e, llm.parts.StreamEvent) for e in events)
-        assert all(e.type == "text" for e in events)
-        assert all(e.part_index == 0 for e in events)
+        text_events = [e for e in events if e.type == "text"]
+        assert text_events
+        assert all(e.part_index == 0 for e in text_events)
         # Text chunks concatenate to the expected full text.
-        assert "".join(e.chunk for e in events) == "Hello"
+        assert "".join(e.chunk for e in text_events) == "Hello"
+        # The terminal finish_reason arrives as a control event, not a
+        # text/part event, and carries the provider's stop reason.
+        stop_events = [e for e in events if e.type == "stop_reason"]
+        assert len(stop_events) == 1
+        assert stop_events[0].stop_reason == "stop"
+        assert stop_events[0].part_index is None
 
     def test_text_stream_plain_iteration_still_returns_strings(self, httpx2_mock):
         httpx2_mock.add_response(
@@ -426,7 +433,11 @@ class TestStreamingExecuteYieldsStreamEvents:
         response = model.prompt("hi", key=API_KEY)
         response.text()
         assert response.messages() == [
-            llm.Message(role="assistant", parts=[llm.parts.TextPart(text="Hello")])
+            llm.Message(
+                role="assistant",
+                parts=[llm.parts.TextPart(text="Hello")],
+                stop_reason="stop",
+            )
         ]
 
     def test_tool_call_stream_yields_name_and_args_events(self, httpx2_mock):
@@ -520,8 +531,11 @@ class TestAsyncStreamingExecuteYieldsStreamEvents:
         async for event in response.astream_events():
             events.append(event)
         assert all(isinstance(e, llm.parts.StreamEvent) for e in events)
-        assert [e.type for e in events] == ["text"] * len(events)
-        assert "".join(e.chunk for e in events) == "Hello"
+        text_events = [e for e in events if e.type == "text"]
+        assert "".join(e.chunk for e in text_events) == "Hello"
+        stop_events = [e for e in events if e.type == "stop_reason"]
+        assert [e.stop_reason for e in stop_events] == ["stop"]
+        assert [e.type for e in events] == ["text", "text", "stop_reason"]
 
 
 def _text_stream_with_reasoning_usage(reasoning_tokens):
@@ -562,6 +576,7 @@ class TestReasoningTokenCount:
                     llm.parts.ReasoningPart(text="", redacted=True),
                     llm.parts.TextPart(text="Hello"),
                 ],
+                stop_reason="stop",
             )
         ]
 
@@ -606,10 +621,15 @@ class TestNonStreamingExecuteYieldsStreamEvents:
         response = model.prompt("hi", key=API_KEY, stream=False)
         events = list(response.stream_events())
         assert events == [
-            llm.parts.StreamEvent(type="text", chunk="Hello", part_index=0)
+            llm.parts.StreamEvent(type="text", chunk="Hello", part_index=0),
+            llm.parts.StreamEvent(type="stop_reason", chunk="", stop_reason="stop"),
         ]
         assert response.messages() == [
-            llm.Message(role="assistant", parts=[llm.parts.TextPart(text="Hello")])
+            llm.Message(
+                role="assistant",
+                parts=[llm.parts.TextPart(text="Hello")],
+                stop_reason="stop",
+            )
         ]
 
 

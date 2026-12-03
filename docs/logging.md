@@ -843,7 +843,8 @@ CREATE TABLE "messages" (
   "hash" TEXT PRIMARY KEY,
   "parent_hash" TEXT REFERENCES "messages"("hash"),
   "role" TEXT,
-  "provider_metadata" TEXT
+  "provider_metadata" TEXT,
+  "stop_reason" TEXT
 );
 CREATE TABLE "parts" (
   "id" INTEGER PRIMARY KEY,

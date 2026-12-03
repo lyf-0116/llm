@@ -29,7 +29,10 @@ from llm.serialization import (
 class TestRequiredOptionalKeys:
     def test_message_dict_required_keys(self):
         assert MessageDict.__required_keys__ == {"role", "parts"}
-        assert MessageDict.__optional_keys__ == {"provider_metadata"}
+        assert MessageDict.__optional_keys__ == {
+            "provider_metadata",
+            "stop_reason",
+        }
 
     def test_text_part_dict_required_keys(self):
         assert TextPartDict.__required_keys__ == {"type", "text"}
@@ -69,7 +72,12 @@ class TestRequiredOptionalKeys:
 
     def test_response_dict_required_keys(self):
         assert ResponseDict.__required_keys__ == {"model", "prompt", "messages"}
-        assert ResponseDict.__optional_keys__ == {"id", "usage", "datetime_utc"}
+        assert ResponseDict.__optional_keys__ == {
+            "id",
+            "usage",
+            "datetime_utc",
+            "stop_reason",
+        }
 
 
 # ---- to_dict output conforms to the TypedDict ----------------------

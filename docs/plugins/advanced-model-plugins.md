@@ -356,7 +356,7 @@ def execute(self, prompt, stream, response, conversation, key=None):
 
 A `StreamEvent` has four frequently-used fields:
 
-- **`type`** — one of `"text"`, `"reasoning"`, `"tool_call_name"`, `"tool_call_args"`, `"tool_result"`.
+- **`type`** — one of `"text"`, `"reasoning"`, `"tool_call_name"`, `"tool_call_args"`, `"tool_result"`; the control type `"stop_reason"` is described [below](#reporting-stop-reason).
 - **`chunk`** — the text fragment. For tool calls this is the tool name (for `tool_call_name`) or a partial JSON string (for `tool_call_args`).
 - **`tool_call_id`** — the provider's id for the tool call, set on `tool_call_name` / `tool_call_args` / `tool_result` events. Also the signal the framework uses to group tool-call events into one `ToolCallPart`.
 - **`provider_metadata`** — an optional `dict[str, dict]` namespaced by provider name. Carries opaque data (signatures, encrypted blobs) that must be echoed back on future requests.
@@ -366,6 +366,8 @@ Three additional fields exist for special cases:
 - **`server_executed: bool`** — set `True` for server-side tool calls (for example, Anthropic web search) and their results. This means the model ran the tool internally as part of responding to the prompt.
 - **`tool_name`** — set on `tool_result` events to identify which tool this result came from.
 - **`part_index: int | None`** — defaults to `None`, which means "let the framework decide which Part this event belongs to." Pass an explicit integer only when you need to override the default grouping (see [below](#part-index-overrides)).
+- **`message_index: int`** — defaults to `0`. Set it to a distinct integer for each assistant message in a single response that contains several (for example the OpenAI Responses API interleaving server-side tool execution with multiple `message` output items). Events with different indexes assemble into different `Message` objects.
+- **`stop_reason: str | None`** — the termination reason carried by a `type="stop_reason"` control event (see [below](#reporting-why-a-message-ended-stop_reason)).
 
 ### How events group into Parts
 
@@ -382,6 +384,24 @@ When you leave `part_index` as `None` (the default), the framework groups events
 | `text`, `tool_call_name`+`args`, `text`   | `TextPart`, `ToolCallPart`, `TextPart`                   |
 | Parallel tool calls (interleaved by id)   | one `ToolCallPart` per distinct `tool_call_id`           |
 | `reasoning`, tool call, `reasoning`       | `ReasoningPart`, `ToolCallPart`, `ReasoningPart`         |
+
+(reporting-stop-reason)=
+### Reporting why a message ended (`stop_reason`)
+
+Providers report why generation stopped — OpenAI calls it `finish_reason` (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, ...). This is a **message-level control fact**, not content: emit it as a dedicated control event rather than as text, so the framework never merges it into a Part:
+
+```python
+yield StreamEvent(
+    type="stop_reason",
+    chunk="",
+    stop_reason=choice.finish_reason,  # e.g. "length" = max_tokens cutoff
+    message_index=message_index,       # 0 for the usual single message
+)
+```
+
+The assembler routes the event onto the assistant `Message` with the matching `message_index` as `Message.stop_reason` (also exposed as `response.stop_reason` for the final message in the common single-message case). The event still appears in `response.stream_events()` / `response.astream_events()` for consumers that want the raw control stream, but plain text iteration skips it.
+
+This matters most for `"length"`: the turn was cut off at the token limit, so trailing text or a tool-call argument JSON may be incomplete. The upper layer can inspect `message.stop_reason` instead of treating the assembled result as a finished turn. In a multi-message response each message gets its own reason — a single response-level field cannot represent that — and the value survives `Response.to_dict()` / `Response.from_dict()`, the async→sync conversion, and the SQLite log store.
 
 (part-index-overrides)=
 ### Setting `part_index` explicitly

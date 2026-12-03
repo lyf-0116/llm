@@ -1759,6 +1759,21 @@ class Chat(_Shared, KeyModel):
                     # Empty strings are noise (OpenAI's first chunk
                     # with role=assistant has content="").
                     yield StreamEvent(type="text", chunk=content)
+                try:
+                    finish_reason = chunk.choices[0].finish_reason
+                except IndexError:
+                    finish_reason = None
+                if finish_reason is not None:
+                    # Control event: carries why this message ended
+                    # ("length" = max_tokens truncation, "tool_calls"
+                    # = a pending tool call, ...). The framework routes
+                    # it onto the assistant Message's stop_reason; it is
+                    # never assembled into a content Part.
+                    yield StreamEvent(
+                        type="stop_reason",
+                        chunk="",
+                        stop_reason=finish_reason,
+                    )
             response.response_json = remove_dict_none_values(combine_chunks(chunks))
             if tool_calls:
                 for value in tool_calls.values():
@@ -1801,6 +1816,13 @@ class Chat(_Shared, KeyModel):
                 yield StreamEvent(
                     type="text",
                     chunk=completion.choices[0].message.content,
+                )
+            finish_reason = completion.choices[0].finish_reason
+            if finish_reason is not None:
+                yield StreamEvent(
+                    type="stop_reason",
+                    chunk="",
+                    stop_reason=finish_reason,
                 )
         self.set_usage(response, usage)
         if usage and (usage.get("completion_tokens_details") or {}).get(
@@ -1876,6 +1898,16 @@ class AsyncChat(_Shared, AsyncKeyModel):
                     content = None
                 if content:
                     yield StreamEvent(type="text", chunk=content)
+                try:
+                    finish_reason = chunk.choices[0].finish_reason
+                except IndexError:
+                    finish_reason = None
+                if finish_reason is not None:
+                    yield StreamEvent(
+                        type="stop_reason",
+                        chunk="",
+                        stop_reason=finish_reason,
+                    )
             if tool_calls:
                 for value in tool_calls.values():
                     response.add_tool_call(
@@ -1918,6 +1950,13 @@ class AsyncChat(_Shared, AsyncKeyModel):
                 yield StreamEvent(
                     type="text",
                     chunk=completion.choices[0].message.content,
+                )
+            finish_reason = completion.choices[0].finish_reason
+            if finish_reason is not None:
+                yield StreamEvent(
+                    type="stop_reason",
+                    chunk="",
+                    stop_reason=finish_reason,
                 )
         self.set_usage(response, usage)
         if usage and (usage.get("completion_tokens_details") or {}).get(
@@ -3299,6 +3338,16 @@ class Completion(Chat):
                     content = None
                 if content is not None:
                     yield content
+                try:
+                    finish_reason = chunk.choices[0].finish_reason
+                except IndexError:
+                    finish_reason = None
+                if finish_reason is not None:
+                    yield StreamEvent(
+                        type="stop_reason",
+                        chunk="",
+                        stop_reason=finish_reason,
+                    )
             combined = combine_chunks(chunks)
             cleaned = remove_dict_none_values(combined)
             response.response_json = cleaned
@@ -3311,6 +3360,13 @@ class Completion(Chat):
             )
             response.response_json = remove_dict_none_values(completion.model_dump())
             yield completion.choices[0].text
+            finish_reason = completion.choices[0].finish_reason
+            if finish_reason is not None:
+                yield StreamEvent(
+                    type="stop_reason",
+                    chunk="",
+                    stop_reason=finish_reason,
+                )
         response._prompt_json = redact_data({"messages": messages})
 
 

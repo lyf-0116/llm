@@ -210,9 +210,15 @@ class LogStore:
             # and only the winner writes the parts.
             cursor = self.db.execute(
                 "insert or ignore into messages"
-                " (hash, parent_hash, role, provider_metadata)"
-                " values (?, ?, ?, ?)",
-                [hash, parent_hash, message.role, _dump(message.provider_metadata)],
+                " (hash, parent_hash, role, provider_metadata, stop_reason)"
+                " values (?, ?, ?, ?, ?)",
+                [
+                    hash,
+                    parent_hash,
+                    message.role,
+                    _dump(message.provider_metadata),
+                    message.stop_reason,
+                ],
             )
             if cursor.rowcount:
                 for position, part in enumerate(message.parts):
@@ -311,6 +317,7 @@ class LogStore:
                 role=row["role"],
                 parts=parts_by_message.get(row["hash"], []),
                 provider_metadata=_load(row["provider_metadata"]),
+                stop_reason=row["stop_reason"],
             )
             for row in rows
         ]
@@ -702,6 +709,7 @@ class LogStore:
                 role=message_row["role"],
                 parts=parts,
                 provider_metadata=_load(message_row["provider_metadata"]),
+                stop_reason=message_row["stop_reason"],
             )
             if message_hash(message, row["parent_hash"]) != row["hash"]:
                 broken.append(row["hash"])
@@ -1334,6 +1342,7 @@ class _LogRowBuilder:
                     role=row["role"],
                     parts=parts_by_message.get(row["hash"], []),
                     provider_metadata=_load(row["provider_metadata"]),
+                    stop_reason=row["stop_reason"],
                 )
         chain: list[Message] = []
         hash_ = tip
