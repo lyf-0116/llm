@@ -14,8 +14,9 @@ import sqlite_utils
 from click.testing import CliRunner
 
 import llm
-from llm.cli import cli
+from llm.cli import cli, load_conversation
 from llm.logs import (
+    ForkError,
     LogStore,
     canonical_json,
     log_row_extras,
@@ -465,6 +466,202 @@ class TestForking:
         store.append(thread_id, [llm.assistant("Hello"), llm.user("More")])
         forked = store.fork(fork_point)
         assert len(store.thread_messages(forked)) == 1
+
+
+class TestForkTurn:
+    def _tool_round(self, store, thread_id, *, turn_id="turn-tool-round"):
+        user_message = llm.user("Search for branch behavior")
+        tool_message = llm.assistant(
+            ToolCallPart(name="search", arguments={"q": "fork"}, tool_call_id="tc-fork")
+        )
+        user_hash = message_hash(user_message, None)
+        tip = store.append(thread_id, [user_message, tool_message])
+        store.db["turns"].insert(
+            {
+                "id": turn_id,
+                "thread_id": thread_id,
+                "parent_message_hash": user_hash,
+                "tip_message_hash": tip,
+                "model": "echo",
+                "resolved_model": "echo",
+                "options_json": "{}",
+                "schema_id": None,
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "token_details": None,
+                "duration_ms": 1,
+                "datetime_utc": "2026-01-01T00:00:00+00:00",
+            }
+        )
+        return tip
+
+    def test_fork_turn_cancels_unpaired_calls_and_uses_new_thread(self, store):
+        source = store.create_thread(name="Original")
+        fork_point = self._tool_round(store, source)
+
+        result = store.fork_turn(source, turn_id="turn-tool-round")
+
+        assert result.thread_id != source
+        assert result.fork_point_hash == fork_point
+        assert result.tip_message_hash != fork_point
+        assert [call.tool_call_id for call in result.cancelled_tool_calls] == [
+            "tc-fork"
+        ]
+        chain = store.thread_messages(result.thread_id)
+        assert [message.role for message in chain] == ["user", "assistant", "tool"]
+        cancellation = chain[-1].parts[0]
+        assert isinstance(cancellation, ToolResultPart)
+        assert cancellation.tool_call_id == "tc-fork"
+        assert cancellation.output == (
+            "Cancelled: Branched before this tool round was completed"
+        )
+        assert cancellation.exception == (
+            "CancelToolCall: Branched before this tool round was completed"
+        )
+        assert store.pending_tool_calls(result.tip_message_hash) == []
+        assert store.thread_tip(source) == fork_point
+        assert len(store.thread_messages(source)) == 2
+        assert store.db["threads"].get(result.thread_id)["forked_from"] == source
+
+    def test_reject_unpaired_fork_does_not_create_a_thread(self, store):
+        source = store.create_thread(name="Original")
+        self._tool_round(store, source)
+        thread_count = store.db["threads"].count
+
+        with pytest.raises(ForkError, match="unresolved tool calls"):
+            store.fork_turn(source, turn_id="turn-tool-round", on_pending="reject")
+
+        assert store.db["threads"].count == thread_count
+
+    def test_fork_rejects_a_hash_from_another_thread(self, store):
+        source = store.create_thread(name="Original")
+        self._tool_round(store, source)
+        other = store.create_thread(name="Other")
+        other_tip = store.append(other, [llm.user("Other prefix")])
+
+        with pytest.raises(ForkError, match="not on thread"):
+            store.fork_turn(source, message_hash=other_tip)
+
+        assert store.db["threads"].count == 2
+
+    def test_fork_turn_can_select_a_turn_by_order(self, store):
+        source = store.create_thread(name="Original")
+        first_tip = self._tool_round(store, source)
+        final_tip = store.append(
+            source,
+            [
+                llm.tool_message(
+                    ToolResultPart(name="search", output="done", tool_call_id="tc-fork")
+                ),
+                llm.assistant("Final answer"),
+            ],
+        )
+        store.db["turns"].insert(
+            {
+                "id": "turn-final",
+                "thread_id": source,
+                "parent_message_hash": first_tip,
+                "tip_message_hash": final_tip,
+                "model": "echo",
+                "options_json": "{}",
+                "datetime_utc": "2026-01-02T00:00:00+00:00",
+            }
+        )
+
+        result = store.fork_turn(source, turn_index=0)
+
+        assert result.fork_point_hash == first_tip
+        assert result.thread_id != source
+        assert [call.tool_call_id for call in result.cancelled_tool_calls] == [
+            "tc-fork"
+        ]
+
+    @staticmethod
+    def _run_echo_tool_round(store):
+        executed = []
+
+        def counted_tool(value: str) -> str:
+            executed.append(value)
+            return value.upper()
+
+        model = llm.get_model("echo")
+        conversation = model.conversation()
+        chain = conversation.chain(
+            json.dumps(
+                {
+                    "tool_calls": [
+                        {"name": "counted_tool", "arguments": {"value": "round3"}}
+                    ]
+                }
+            ),
+            tools=[counted_tool],
+        )
+        chain.on_response(lambda response: response.log_to_db(store.db))
+        chain.text()
+        tool_turn = next(
+            row
+            for row in store.db["turns"].rows
+            if any(
+                isinstance(part, ToolCallPart)
+                for part in store.load_chain(row["tip_message_hash"])[-1].parts
+            )
+        )
+        return model, conversation, tool_turn, executed, counted_tool
+
+    def test_fork_conversation_continues_without_rerunning_tools(self, store):
+        model, source, tool_turn, executed, counted_tool = self._run_echo_tool_round(
+            store
+        )
+        assert executed == ["round3"]
+        source_tip = store.thread_tip(source.id)
+
+        branch = store.fork_conversation(
+            source.id, model=model, turn_id=tool_turn["id"], name="Changed branch"
+        )
+
+        assert branch.id != source.id
+        assert branch.responses == []
+        assert len(branch.loaded_messages or []) == 3
+        branch_chain = branch.chain(
+            "Change the prompt and use a different answer path",
+            tools=[counted_tool],
+        )
+        branch_chain.on_response(lambda response: response.log_to_db(store.db))
+        branch_chain.text()
+
+        assert executed == ["round3"]
+        assert store.thread_tip(source.id) == source_tip
+        assert len(store.thread_messages(source.id)) == 4
+        branch_messages = store.thread_messages(branch.id)
+        assert len(branch_messages) == 5
+        cancellation = branch_messages[2].parts[0]
+        assert isinstance(cancellation, ToolResultPart)
+        original_call = next(
+            part for part in branch_messages[1].parts if isinstance(part, ToolCallPart)
+        )
+        assert cancellation.tool_call_id == original_call.tool_call_id
+        assert cancellation.output.startswith("Cancelled:")
+        assert branch_messages[-1].role == "assistant"
+
+    def test_reloaded_fork_uses_branch_thread_and_reconciled_history(
+        self, db_factory, tmp_path
+    ):
+        path = str(tmp_path / "logs.db")
+        db = db_factory(path)
+        store = LogStore(db)
+        model, source, tool_turn, _, _ = self._run_echo_tool_round(store)
+
+        branch = store.fork_conversation(
+            source.id, model=model, turn_id=tool_turn["id"]
+        )
+        reloaded = load_conversation(branch.id, database=path)
+
+        assert reloaded is not None
+        assert reloaded.id == branch.id
+        assert reloaded.responses == []
+        assert len(reloaded.loaded_messages or []) == 3
+        assert reloaded.loaded_messages[-1].role == "tool"
+        assert isinstance(reloaded.loaded_messages[-1].parts[0], ToolResultPart)
 
 
 # ---- pending tool calls ----------------------------------------------

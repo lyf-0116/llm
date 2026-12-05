@@ -19,12 +19,21 @@ again, so the hash always covers the content as the model saw it -
 import datetime
 import hashlib
 import json
+from dataclasses import dataclass, field
 from typing import Any
 
 from condense_json import UncondenseError, condense_json, uncondense_json
 
 from .migrations import migrate
-from .models import Attachment, ServerSideTool, _conversation_name
+from .models import (
+    Attachment,
+    CancelToolCall,
+    Conversation,
+    ServerSideTool,
+    ToolCall,
+    _conversation_name,
+    pending_tool_calls_in_messages,
+)
 from .parts import (
     AttachmentPart,
     Message,
@@ -44,6 +53,8 @@ from .utils import (
 
 __all__ = [
     "HASH_PREFIX",
+    "ForkError",
+    "ForkResult",
     "LogStore",
     "canonical_json",
     "content_hash",
@@ -56,6 +67,23 @@ __all__ = [
 HASH_PREFIX = "b2:"
 
 _DIGEST_SIZE = 16
+
+
+class ForkError(ValueError):
+    """A fork request names a cut point that cannot be reconciled."""
+
+
+@dataclass
+class ForkResult:
+    """The new thread created by :meth:`LogStore.fork_turn`."""
+
+    thread_id: str
+    fork_point_hash: str
+    tip_message_hash: str
+    forked_from: str | None
+    pending_tool_calls: list[ToolCall] = field(default_factory=list)
+    cancelled_tool_calls: list[ToolCall] = field(default_factory=list)
+    cancellation_message_hash: str | None = None
 
 
 def canonical_json(obj: Any) -> str:
@@ -430,6 +458,180 @@ class LogStore:
             raise KeyError(message_hash_)
         return self.create_thread(name=name, tip=message_hash_, forked_from=forked_from)
 
+    def _thread_row(self, thread_id: str) -> dict[str, Any]:
+        rows = list(self.db.query("select * from threads where id = ?", [thread_id]))
+        if not rows:
+            raise KeyError(thread_id)
+        return rows[0]
+
+    def _assert_message_on_thread(self, thread_id: str, message_hash_: str) -> None:
+        """Validate that a cut point is on the source thread's linear chain."""
+        current = self.thread_tip(thread_id)
+        seen: set[str] = set()
+        while current is not None and current not in seen:
+            if current == message_hash_:
+                return
+            seen.add(current)
+            row = next(
+                iter(
+                    self.db.query(
+                        "select parent_hash from messages where hash = ?", [current]
+                    )
+                ),
+                None,
+            )
+            if row is None:
+                raise KeyError(current)
+            current = row["parent_hash"]
+        raise ForkError(f"Message {message_hash_!r} is not on thread {thread_id!r}")
+
+    @staticmethod
+    def _cancellation_message(pending_calls: list[ToolCall], reason: str) -> Message:
+        cancellation = CancelToolCall(reason)
+        return Message(
+            role="tool",
+            parts=[
+                ToolResultPart(
+                    name=tool_call.name,
+                    output=f"Cancelled: {cancellation}",
+                    tool_call_id=tool_call.tool_call_id,
+                    exception=f"{type(cancellation).__name__}: {cancellation}",
+                )
+                for tool_call in pending_calls
+            ],
+        )
+
+    def fork_turn(
+        self,
+        thread_id: str,
+        *,
+        turn_id: str | None = None,
+        turn_index: int | None = None,
+        message_hash: str | None = None,
+        name: str | None = None,
+        on_pending: str = "cancel",
+        cancellation_reason: str = ("Branched before this tool round was completed"),
+    ) -> ForkResult:
+        """Fork a thread at one of its logged turns.
+
+        The cut point is resolved from turn order when ``turn_id`` or
+        ``turn_index`` is supplied. The selected prefix is checked against
+        the source thread so a hash from another branch cannot be attached
+        as if it were this thread's turn.
+
+        A cut at an assistant message that still has unresolved local tool
+        calls is not silently treated as a live pause. With
+        ``on_pending="cancel"`` (the default), matching cancellation
+        results are appended to the new branch, making the history valid
+        for a changed prompt/model without executing the old tools again.
+        Use ``on_pending="reject"`` to require an explicit resume instead,
+        or ``on_pending="ignore"`` for callers that will resume the calls
+        themselves.
+        """
+        if on_pending not in {"cancel", "reject", "ignore"}:
+            raise ValueError(f"Unknown on_pending policy: {on_pending!r}")
+
+        source_thread = self._thread_row(thread_id)
+        if turn_id is not None:
+            turn_rows = list(
+                self.db.query(
+                    "select * from turns where id = ? and thread_id = ?",
+                    [turn_id, thread_id],
+                )
+            )
+            if not turn_rows:
+                raise KeyError(turn_id)
+            fork_point = turn_rows[0]["tip_message_hash"]
+        elif turn_index is not None:
+            turn_rows = list(
+                self.db.query(
+                    "select tip_message_hash from turns "
+                    "where thread_id = ? order by rowid",
+                    [thread_id],
+                )
+            )
+            if not 0 <= turn_index < len(turn_rows):
+                raise IndexError(turn_index)
+            fork_point = turn_rows[turn_index]["tip_message_hash"]
+        elif message_hash is not None:
+            fork_point = message_hash
+        else:
+            raise ValueError("fork_turn requires turn_id, turn_index, or message_hash")
+
+        if not self.db["messages"].count_where("hash = ?", [fork_point]):
+            raise KeyError(fork_point)
+        self._assert_message_on_thread(thread_id, fork_point)
+
+        pending_calls = pending_tool_calls_in_messages(self.load_chain(fork_point))
+        if pending_calls and on_pending == "reject":
+            ids = ", ".join(call.tool_call_id or call.name for call in pending_calls)
+            raise ForkError(
+                f"Fork point {fork_point!r} has unresolved tool calls: {ids}"
+            )
+
+        branch_id = self.create_thread(
+            name=name if name is not None else source_thread["name"],
+            tip=fork_point,
+            forked_from=thread_id,
+        )
+        tip = fork_point
+        cancelled_calls: list[ToolCall] = []
+        cancellation_hash: str | None = None
+
+        if pending_calls and on_pending == "cancel":
+            cancellation_message = self._cancellation_message(
+                pending_calls, cancellation_reason
+            )
+            tip = self.append(branch_id, [cancellation_message])
+            cancelled_calls = list(pending_calls)
+            cancellation_hash = tip
+
+        return ForkResult(
+            thread_id=branch_id,
+            fork_point_hash=fork_point,
+            tip_message_hash=tip,
+            forked_from=thread_id,
+            pending_tool_calls=pending_calls,
+            cancelled_tool_calls=cancelled_calls,
+            cancellation_message_hash=cancellation_hash,
+        )
+
+    def fork_conversation(
+        self,
+        thread_id: str,
+        *,
+        model: Any,
+        turn_id: str | None = None,
+        turn_index: int | None = None,
+        message_hash: str | None = None,
+        name: str | None = None,
+        on_pending: str = "cancel",
+        cancellation_reason: str = ("Branched before this tool round was completed"),
+    ) -> Conversation:
+        """Create a fresh in-memory conversation for a forked thread.
+
+        The conversation id is the newly created branch thread id and its
+        only history source is the reconciled message chain read from
+        storage. This prevents the process-local response list and the
+        loaded message chain from representing two different cut points.
+        """
+        fork = self.fork_turn(
+            thread_id,
+            turn_id=turn_id,
+            turn_index=turn_index,
+            message_hash=message_hash,
+            name=name,
+            on_pending=on_pending,
+            cancellation_reason=cancellation_reason,
+        )
+        thread_row = self._thread_row(fork.thread_id)
+        return Conversation(
+            model=model,
+            id=fork.thread_id,
+            name=name if name is not None else thread_row["name"],
+            loaded_messages=self.thread_messages(fork.thread_id),
+        )
+
     def thread_tip(self, thread_id: str) -> str | None:
         "The message a thread currently points at."
         rows = list(self.db.query("select * from threads where id = ?", [thread_id]))
@@ -718,11 +920,7 @@ class LogStore:
         chain = self.load_chain(tip)
         if not chain:
             return []
-        return [
-            part
-            for part in chain[-1].parts
-            if isinstance(part, ToolCallPart) and not part.server_executed
-        ]
+        return pending_tool_calls_in_messages(chain)
 
 
 def ensure_attachment(db, attachment) -> str:

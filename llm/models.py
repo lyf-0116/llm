@@ -2860,7 +2860,7 @@ def _chain_for_tool_results(prior_response, tool_results, attachments) -> list[A
     return _append_tool_results_to_chain(chain, tool_results, attachments)
 
 
-def _trailing_pending_tool_calls(messages) -> list[ToolCall]:
+def pending_tool_calls_in_messages(messages) -> list[ToolCall]:
     """Find unresolved tool calls at the end of a message history.
 
     Returns ToolCall objects from the last assistant message containing
@@ -2972,7 +2972,7 @@ class _BaseChainResponse:
         history."""
         if not self.prompt.tools:
             return []
-        return _trailing_pending_tool_calls(self.prompt.messages)
+        return pending_tool_calls_in_messages(self.prompt.messages)
 
     def _resume_prompt(self, tool_results: list[ToolResult]) -> Prompt:
         """The first prompt for a resumed chain: the original history

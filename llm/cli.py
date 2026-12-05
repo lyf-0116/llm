@@ -1440,6 +1440,7 @@ def load_conversation(
                 conversation_id = matches[0]["id"]
             else:
                 return None
+        provenance_thread_id = conversation_id
         try:
             row = cast(sqlite_utils.db.Table, db["conversations"]).get(conversation_id)
         except sqlite_utils.db.NotFoundError:
@@ -1460,6 +1461,16 @@ def load_conversation(
                 ),
                 None,
             )
+            if model_match is None and thread_row["forked_from"]:
+                provenance_thread_id = thread_row["forked_from"]
+                model_match = next(
+                    db.query(
+                        "select model from turns where thread_id = ? "
+                        "order by id desc limit 1",
+                        [provenance_thread_id],
+                    ),
+                    None,
+                )
             if model_match is None:
                 raise click.ClickException(
                     f"No conversation found with id={conversation_id}"
@@ -1523,7 +1534,7 @@ def load_conversation(
                 select id from turns where thread_id = ? order by id limit 1
             )
             """,
-            [conversation_id],
+            [provenance_thread_id],
         ):
             if (
                 tool_row["plugin"] is None

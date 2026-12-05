@@ -518,6 +518,16 @@ Because messages form a parent-linked tree, a conversation can fork: a new threa
 
 Shared rows cut both ways. Deleting a conversation is not the same as deleting its rows, because another thread may reach the same messages - removing them would silently corrupt that thread's history. For this reason LLM does not currently delete message rows at all; garbage collection of unreachable messages is deliberately left as future work.
 
+(logging-message-store-fork-turns)=
+
+### Forking at a tool-round boundary
+
+`LogStore.fork(message_hash, ...)` is the low-level tree pointer: it can point a new thread at any stored message. Applications that branch from a logged turn should use `LogStore.fork_turn(thread_id, turn_id=...)`, or select the same cut with `turn_index=` or `message_hash=`. The turn's `tip_message_hash` is resolved in insertion order, the cut is checked against the source thread's parent chain, and the tail is classified with the same pending-tool-call rule used by chain resume.
+
+A cut at the tool-call round often ends in an assistant message containing local tool calls, before those calls have results in the selected prefix. From the branch's point of view those calls are unresolved. The default `on_pending="cancel"` appends a tool-role message with matching `Cancelled: ...` results and advances the new branch to that reconciled tip. The branch then has a valid history for a changed prompt or a different model, and continuing it does not run the old tool calls again. Use `on_pending="reject"` to refuse such a cut, or `on_pending="ignore"` when the caller explicitly intends to resume the pending calls with `model.chain(messages=...)`.
+
+`LogStore.fork_conversation(...)` creates the fork and returns a `Conversation` whose id is the new branch thread id and whose `loaded_messages` is the reconciled branch chain. `load_conversation(branch_id, database=...)` reads that branch chain on reopen; when the branch has not recorded a turn of its own yet, model and tool provenance are inherited from the source thread recorded in `forked_from`. The fork never updates the source thread's tip.
+
 (logging-message-store-references)=
 
 ### Storage by reference
