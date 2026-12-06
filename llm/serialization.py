@@ -61,7 +61,7 @@ class AttachmentDict(TypedDict, total=False):
     may carry a type, a url, a path, and/or base64-encoded content.
     """
 
-    type: str
+    type: str | None
     url: str
     path: str
     # base64-encoded bytes when the attachment was constructed with raw

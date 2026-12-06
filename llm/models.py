@@ -78,7 +78,12 @@ class Attachment:
     path: str | None = None
     url: str | None = None
     content: bytes | None = None
-    _id: str | None = None
+    _id: str | None = field(default=None, repr=False, compare=False)
+    _resolved_type: str | None = field(default=None, repr=False, compare=False)
+    _type_resolution_attempted: bool = field(default=False, repr=False, compare=False)
+    _type_resolution_error: Exception | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def id(self):
         # Hash of the binary content, or of '{"url": "https://..."}' for URL attachments
@@ -93,21 +98,64 @@ class Attachment:
                 ).hexdigest()
         return self._id
 
-    def resolve_type(self):
-        "Return the content type, guessing from content if not specified."
+    def resolve_type(self, *, raise_errors: bool = True):
+        """Return the content type, guessing from content if not specified.
+
+        The first resolution is pinned on the Attachment. URL attachments
+        are probed with a HEAD request, and a server is free to answer
+        that differently on every request; the model sees one answer, so
+        logging and later turns must use that same answer too.
+        """
         if self.type:
             return self.type
-        # Derive it from path or url or content
-        if self.path:
-            return mimetype_from_path(self.path)
-        if self.url:
-            with httpx2.Client(follow_redirects=True, max_redirects=3) as client:
-                response = client.head(self.url)
-            response.raise_for_status()
-            return response.headers.get("content-type")
-        if self.content:
-            return mimetype_from_string(self.content)
-        raise ValueError("Attachment has no type and no content to derive it from")
+        if self._type_resolution_attempted:
+            if self._type_resolution_error is not None:
+                if raise_errors:
+                    raise self._type_resolution_error
+                return None
+            return self._resolved_type
+
+        self._type_resolution_attempted = True
+        try:
+            # Derive it from path or url or content
+            if self.path:
+                resolved = mimetype_from_path(self.path)
+            elif self.url:
+                with httpx2.Client(follow_redirects=True, max_redirects=3) as client:
+                    response = client.head(self.url)
+                response.raise_for_status()
+                resolved = response.headers.get("content-type")
+            elif self.content:
+                resolved = mimetype_from_string(self.content)
+            else:
+                raise ValueError(
+                    "Attachment has no type and no content to derive it from"
+                )
+        except Exception as ex:
+            self._type_resolution_error = ex
+            if raise_errors:
+                raise
+            return None
+
+        # Pinning the inferred type here makes later serialization and
+        # logging observe exactly the type the model was sent. Keep the
+        # user-facing ``type`` untouched: plugins rely on it to mean
+        # "explicitly declared".
+        self._resolved_type = resolved
+        return resolved
+
+    def __eq__(self, other):
+        if not isinstance(other, Attachment):
+            return NotImplemented
+        # Compare the effective type: an inferred type and an explicitly
+        # declared type describe the same model-visible attachment.
+        return (
+            self.path == other.path
+            and self.url == other.url
+            and self.content == other.content
+            and (self.type or self._resolved_type)
+            == (other.type or other._resolved_type)
+        )
 
     def content_bytes(self):
         "Return the binary content, reading from path or URL if needed."
@@ -140,13 +188,19 @@ class Attachment:
 
     @classmethod
     def from_row(cls, row):
-        return cls(
+        attachment = cls(
             _id=row["id"],
             type=row["type"],
             path=row["path"],
             url=row["url"],
             content=row["content"],
         )
+        # The stored type is the type that was logged. Do not probe the
+        # URL again on every read - a HEAD response is not guaranteed to
+        # agree with the one the model originally saw.
+        attachment._type_resolution_attempted = True
+        attachment._resolved_type = row["type"]
+        return attachment
 
 
 @dataclass

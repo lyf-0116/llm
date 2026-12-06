@@ -30,8 +30,19 @@ from .serialization import (
 
 def _attachment_to_dict(att: Attachment) -> AttachmentDict:
     d: dict[str, Any] = {}
-    if att.type:
-        d["type"] = att.type
+    type_ = att.type or att._resolved_type
+    if not type_ and not att.url:
+        # Content and path-backed attachments can be identified locally.
+        # URL attachments are only probed when they have actually been
+        # through resolve_type(), to avoid surprise network calls from
+        # serialization.
+        type_ = att.resolve_type(raise_errors=False)
+    if type_:
+        d["type"] = type_
+    elif att._type_resolution_attempted:
+        # "Probed and unknown" is different from "never probed". Record
+        # it so a later turn does not guess a different type.
+        d["type"] = None
     if att.url:
         d["url"] = att.url
     if att.path:
@@ -46,12 +57,16 @@ def _attachment_from_dict(d: AttachmentDict) -> Attachment:
     content_bytes: bytes | None = None
     if isinstance(raw_content, str):
         content_bytes = base64.b64decode(raw_content)
-    return Attachment(
+    attachment = Attachment(
         type=d.get("type"),
         path=d.get("path"),
         url=d.get("url"),
         content=content_bytes,
     )
+    if "type" in d:
+        attachment._type_resolution_attempted = True
+        attachment._resolved_type = d.get("type")
+    return attachment
 
 
 @dataclass

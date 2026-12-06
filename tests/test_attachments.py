@@ -207,6 +207,42 @@ def test_attachment_resolve_type_follows_redirects(httpx2_mock):
     assert attachment.resolve_type() == "image/png"
 
 
+def test_attachment_resolve_type_is_pinned_after_first_probe(httpx2_mock):
+    httpx2_mock.add_response(
+        method="HEAD",
+        url="https://example.com/flaky.png",
+        headers={"content-type": "image/png"},
+    )
+    httpx2_mock.add_response(
+        method="HEAD",
+        url="https://example.com/flaky.png",
+        headers={"content-type": "image/jpeg"},
+        is_optional=True,
+    )
+    attachment = llm.Attachment(url="https://example.com/flaky.png")
+    assert attachment.resolve_type() == "image/png"
+    assert attachment.resolve_type() == "image/png"
+    assert attachment.type is None
+    assert len(httpx2_mock.get_requests()) == 1
+
+
+def test_attachment_resolve_type_can_report_missing_type(httpx2_mock):
+    httpx2_mock.add_response(
+        method="HEAD",
+        url="https://example.com/missing.png",
+        status_code=404,
+    )
+    attachment = llm.Attachment(url="https://example.com/missing.png")
+    assert attachment.resolve_type(raise_errors=False) is None
+    # The failed probe is pinned too: the next turn must not guess again.
+    assert attachment.resolve_type(raise_errors=False) is None
+    assert len(httpx2_mock.get_requests()) == 1
+    payload = llm.parts.AttachmentPart(attachment=attachment).to_dict()
+    assert payload["attachment"]["type"] is None
+    restored = llm.parts.Part.from_dict(payload)
+    assert restored.attachment.resolve_type(raise_errors=False) is None
+
+
 def test_attachment_resolve_type_limits_redirects(httpx2_mock):
     for redirect in range(4):
         httpx2_mock.add_response(

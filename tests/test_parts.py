@@ -196,6 +196,15 @@ class TestAttachmentPart:
         restored = llm.parts.Part.from_dict(json.loads(json.dumps(part.to_dict())))
         assert restored.attachment.content == b"\x00\x01\x02"
 
+    def test_inferred_type_is_preserved_on_roundtrip(self):
+        att = llm.Attachment(content=b"\x89PNG\r\n\x1a\n")
+        part = llm.parts.AttachmentPart(attachment=att)
+        payload = json.loads(json.dumps(part.to_dict()))
+        assert payload["attachment"]["type"] == "image/png"
+        restored = llm.parts.Part.from_dict(payload)
+        assert restored.attachment.type == "image/png"
+        assert restored.attachment.resolve_type() == "image/png"
+
 
 class TestUnknownPart:
     def test_from_dict_unknown_type_raises(self):

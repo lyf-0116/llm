@@ -82,6 +82,21 @@ def content_hash(obj: Any) -> str:
     return f"{HASH_PREFIX}{digest}"
 
 
+def _attachment_content_id(attachment) -> str:
+    "Hash the attachment's content, or its URL for URL-backed attachments."
+    if attachment.content:
+        return hashlib.sha256(attachment.content).hexdigest()
+    if attachment.path:
+        try:
+            with open(attachment.path, "rb") as fp:
+                return hashlib.sha256(fp.read()).hexdigest()
+        except OSError:
+            return f"missing:{attachment.path}"
+    return hashlib.sha256(
+        json.dumps({"url": attachment.url}).encode("utf-8")
+    ).hexdigest()
+
+
 def _canonical_attachment(attachment) -> dict:
     """The hashed form of an attachment: content identity plus the
     model-visible media type.
@@ -99,24 +114,11 @@ def _canonical_attachment(attachment) -> dict:
     attachments hash the URL itself - the log records which URL was
     sent, not whatever it served that day.
     """
-    if attachment.content:
-        content_id = hashlib.sha256(attachment.content).hexdigest()
-    elif attachment.path:
-        try:
-            with open(attachment.path, "rb") as fp:
-                content_id = hashlib.sha256(fp.read()).hexdigest()
-        except OSError:
-            content_id = f"missing:{attachment.path}"
-    else:
-        content_id = hashlib.sha256(
-            json.dumps({"url": attachment.url}).encode("utf-8")
-        ).hexdigest()
-    try:
-        type_ = attachment.resolve_type()
-    except OSError:
-        # A deleted path-backed file - the content hash above already
-        # carries the missing marker
-        type_ = attachment.type
+    content_id = _attachment_content_id(attachment)
+    # A broken URL or deleted file must not make the whole turn
+    # unloggable. The content id still records what was sent, and the
+    # type is explicitly unknown.
+    type_ = attachment.resolve_type(raise_errors=False)
     return {"id": content_id, "type": type_}
 
 
@@ -726,12 +728,18 @@ class LogStore:
 
 
 def ensure_attachment(db, attachment) -> str:
-    "Store an attachment, returning its content-addressed id."
-    attachment_id = attachment.id()
+    "Store an attachment, returning its content-and-type-addressed id."
+    canonical = _canonical_attachment(attachment)
+    # The id must cover the media type as well as the bytes. The model
+    # sees both, so image/png and image/jpeg for identical bytes are
+    # distinct attachments and must not replace each other.
+    attachment_id = hashlib.sha256(
+        canonical_json(canonical).encode("utf-8")
+    ).hexdigest()
     db["attachments"].insert(
         {
             "id": attachment_id,
-            "type": attachment.resolve_type(),
+            "type": canonical["type"],
             "path": attachment.path,
             "url": attachment.url,
             "content": attachment.content,

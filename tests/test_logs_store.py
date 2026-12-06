@@ -1310,6 +1310,87 @@ class TestAttachmentHashing:
         assert store.verify() == [tip]
 
 
+class TestAttachmentLogging:
+    def test_url_type_is_probed_once_and_the_first_answer_is_logged(
+        self, store, httpx2_mock
+    ):
+        url = "https://example.com/flaky.png"
+        httpx2_mock.add_response(
+            method="HEAD",
+            url=url,
+            headers={"content-type": "image/png"},
+        )
+        httpx2_mock.add_response(
+            method="HEAD",
+            url=url,
+            headers={"content-type": "image/jpeg"},
+            is_optional=True,
+        )
+        attachment = Attachment(url=url)
+        tip = store.ensure_chain(
+            [
+                Message(
+                    role="user",
+                    parts=[AttachmentPart(attachment=attachment)],
+                )
+            ]
+        )
+        assert attachment.resolve_type() == "image/png"
+        assert len(httpx2_mock.get_requests()) == 1
+        row = next(iter(store.db["attachments"].rows))
+        assert row["type"] == "image/png"
+        assert store.load_chain(tip)[0].parts[0].attachment.type == "image/png"
+        assert store.verify() == []
+
+    def test_an_unresolvable_type_does_not_drop_the_rest_of_the_message(
+        self, store, httpx2_mock
+    ):
+        url = "https://example.com/missing.png"
+        httpx2_mock.add_response(method="HEAD", url=url, status_code=404)
+        attachment = Attachment(url=url)
+        tip = store.ensure_chain(
+            [
+                Message(
+                    role="user",
+                    parts=[AttachmentPart(attachment=attachment)],
+                )
+            ]
+        )
+        assert tip is not None
+        assert store.db["messages"].count == 1
+        row = next(iter(store.db["attachments"].rows))
+        assert row["type"] is None
+        assert row["url"] == url
+        assert store.verify() == []
+
+    def test_same_bytes_with_different_types_are_distinct_attachments(self, store):
+        png = Attachment(type="image/png", content=b"SAME BYTES")
+        jpeg = Attachment(type="image/jpeg", content=b"SAME BYTES")
+        first = store.ensure_chain(
+            [
+                Message(
+                    role="user",
+                    parts=[AttachmentPart(attachment=png)],
+                )
+            ]
+        )
+        second = store.ensure_chain(
+            [
+                Message(
+                    role="user",
+                    parts=[AttachmentPart(attachment=jpeg)],
+                )
+            ],
+            parent=first,
+        )
+        rows = {row["type"]: row for row in store.db["attachments"].rows}
+        assert set(rows) == {"image/png", "image/jpeg"}
+        assert rows["image/png"]["id"] != rows["image/jpeg"]["id"]
+        assert store.load_chain(first)[0].parts[0].attachment.type == "image/png"
+        assert store.load_chain(second)[-1].parts[0].attachment.type == "image/jpeg"
+        assert store.verify() == []
+
+
 class TestRepeatedAttachments:
     def test_a_tool_result_can_carry_the_same_attachment_twice(self, store):
         attachment = Attachment(type="image/png", content=b"PNG BYTES")
